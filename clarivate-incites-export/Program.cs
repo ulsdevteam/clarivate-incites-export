@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -9,7 +10,7 @@ using CsvHelper;
 using Dapper;
 using dotenv.net;
 using Microsoft.Extensions.Configuration;
-using Oracle.ManagedDataAccess.Client;
+using Snowflake.Data.Client;
 using clarivate_incites_export;
 
 DotEnv.Load();
@@ -20,26 +21,26 @@ Parser.Default.ParseArguments<Options>(args).WithParsed(options =>
 {
     try { RunExport(options); }
     catch (ConnectionException e) { Console.Error.WriteLine(e); }
-    catch (OracleException e) { Console.Error.WriteLine("Oracle Error: " + e); }
+    catch (SnowflakeDbException e) { Console.Error.WriteLine("Snowflake Error: " + e); }
 });
 
 void RunExport(Options options)
 {
     using var udDataConnection = Connect("UD_DATA_CONNECTION");
-    using var orcidConnection = Connect("ORCID_CONNECTION");
+    // using var orcidConnection = Connect("ORCID_CONNECTION");
 
     var idLookup = new IdentifierLookup();
-    var identifiers = udDataConnection.Query<IdentifierData>(GetSql("ResearcherIdsQuery.sql"));
-    foreach (var (emplid, username, email, identifierId, identifierValue) in identifiers)
-    {
-        if (!string.IsNullOrWhiteSpace(email)) { idLookup.AddEmail(emplid, username, email); }
-        var identifierName = Identifier.TranslateId(identifierId);
-        if (identifierName == "EMAIL") { idLookup.AddEmail(emplid, username, identifierValue); }
-        else { idLookup.AddId(emplid, username, new Identifier(identifierName, identifierValue)); }
-    }
+    // var identifiers = udDataConnection.Query<IdentifierData>(GetSql("ResearcherIdsQuery.sql"));
+    // foreach (var (emplid, username, email, identifierId, identifierValue) in identifiers)
+    // {
+    //     if (!string.IsNullOrWhiteSpace(email)) { idLookup.AddEmail(emplid, username, email); }
+    //     var identifierName = Identifier.TranslateId(identifierId);
+    //     if (identifierName == "EMAIL") { idLookup.AddEmail(emplid, username, identifierValue); }
+    //     else { idLookup.AddId(emplid, username, new Identifier(identifierName, identifierValue)); }
+    // }
 
-    var orcids = orcidConnection.Query<OrcidData>(GetSql("OrcidQuery.sql"));
-    foreach (var (username, orcid) in orcids) { idLookup.AddId(null, username, new Identifier("ORCID", orcid)); }
+    // var orcids = orcidConnection.Query<OrcidData>(GetSql("OrcidQuery.sql"));
+    // foreach (var (username, orcid) in orcids) { idLookup.AddId(null, username, new Identifier("ORCID", orcid)); }
 
     var locationDifferentiator = new Dictionary<string, int>();
 
@@ -49,14 +50,14 @@ void RunExport(Options options)
         if (locationDifferentiator.TryGetValue(parentOrgId, out var num))
         {
             locationDifferentiator[parentOrgId] = num + 1;
-            return parentOrgId + num;
+            return parentOrgId + num.ToString().PadLeft(2, '0');
         }
         locationDifferentiator[parentOrgId] = 2;
-        return parentOrgId + "1";
+        return parentOrgId + "01";
     }
 
     var employeeData = udDataConnection.Query<EmployeeData>(GetSql("EmployeeDataQuery.sql")).ToList();
-    var maxJobKeyLen = employeeData.Select(e => e.JOB_KEY.Length).Max();
+    var jobKeys = JobKeys.Build(employeeData);
     var (orgHierarchy, researcherRecords) = new HierarchyBuilder()
         .TopLevel("0", "Selections from University of Pittsburgh")
         .Then(
@@ -73,8 +74,8 @@ void RunExport(Options options)
             (_, parent) => GetLocationOrgId(parent.OrganizationID),
             (e, parent) => parent.OrganizationName + " - " + (e.BUILDING_NAME ?? "Unknown Office Location"))
         .Then(
-            e => e.JOB_KEY,
-            (e, parent) => parent.OrganizationID + e.JOB_KEY.PadLeft(maxJobKeyLen, '0'),
+            jobKeys.GetKey,
+            (e, parent) => parent.OrganizationID + jobKeys.GetKey(e),
             (e, parent) => parent.OrganizationName + " - " + e.JOB_FAMILY + " - " + e.JOB_CLASS)
         .Then(
             e => TenureCode(e.FACULTY_TENURE_STATUS_DESCR),
@@ -82,7 +83,7 @@ void RunExport(Options options)
             (e, parent) => parent.OrganizationName + " - " + TenureDesc(e.FACULTY_TENURE_STATUS_DESCR))
         .BuildRecords(employeeData, idLookup);
 
-    var dupes = orgHierarchy.GroupBy(o => long.Parse(o.OrganizationID)).Where(g => g.Count() > 1);
+    var dupes = orgHierarchy.GroupBy(o => long.Parse(o.OrganizationID)).Where(g => g.Count() > 1).ToList();
     foreach (var dupe in dupes)
     {
         Console.Error.WriteLine($"WARNING: Duplicate organization id: {dupe.Key}");
@@ -93,11 +94,11 @@ void RunExport(Options options)
     WriteToCsv(options.ResearchersCsvOutputPath ?? $"res_{DateTime.Today:yyyy-MM-dd}.csv", researcherRecords);
 }
 
-OracleConnection Connect(string connectionStringName)
+IDbConnection Connect(string connectionStringName)
 {
     try
     {
-        var connection = new OracleConnection(config[connectionStringName]);
+        var connection = new SnowflakeDbConnection(config[connectionStringName]);
         connection.Open();
         return connection;
     }
